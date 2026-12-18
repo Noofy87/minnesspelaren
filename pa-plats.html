@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>MemorySpace – På plats</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0c0f0d;color:#eef1ea;font:17px/1.5 system-ui,"Segoe UI",sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px max(24px,calc(50vw - 270px));background:#0c0f0d}
+h1{font-size:30px;line-height:1.2;margin:0;font-weight:600}
+p{margin:0;color:#b9c2b6}
+.rad{display:flex;gap:12px;flex-wrap:wrap}.rad label{flex:1;min-width:110px;color:#b9c2b6;font-size:15px}
+input[type=number]{width:100%;font:inherit;padding:10px;border-radius:8px;border:1px solid #3a443c;background:#161b17;color:inherit}
+button,.fil{font:inherit;min-height:48px;padding:12px 18px;border:0;border-radius:10px;background:#e9d9a6;color:#0c0f0d;font-weight:600;cursor:pointer;text-align:center}
+.lugn{background:#232a25;color:#eef1ea;font-weight:400}
+.fil input{position:absolute;opacity:0;width:1px;height:1px}
+#knappar{position:fixed;left:0;right:0;bottom:0;padding:12px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#status{color:#e9d9a6}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Minnet på plats</h1>
+  <p>Stå där du filmade. Människor och djur i videon träder fram i rummet igen. Videon läses bara på den här enheten och laddas aldrig upp. En liten AI-modell för utklippning hämtas och körs här.</p>
+  <div class="rad">
+    <label>Från sekund<input id="fran" type="number" step="0.1" min="0" value="0"></label>
+    <label>Till sekund (0 = slutet)<input id="till" type="number" step="0.1" min="0" value="0"></label>
+    <label>Avstånd vid start, meter (räknas sedan ut från golvet)<input id="avst" type="number" step="0.5" min="1" max="15" value="3"></label>
+  </div>
+  <button id="lagt" hidden>Öppna klippet från vardagsrummet</button>
+  <label class="fil">Välj video<input id="fil" type="file" accept="video/*"></label>
+  <p id="status" role="status"></p>
+</div>
+<div id="knappar" hidden>
+  <span id="arfel" role="alert" style="flex-basis:100%;text-align:center;color:#ffb4a0"></span>
+  <button id="ar" hidden>Öppna på plats</button>
+  <button id="spela" class="lugn">Pausa</button>
+  <button id="matt" class="lugn">Visa hela bilden</button>
+</div>
+<script src="three.min.js"></script>
+<script>
+'use strict';
+/* "På plats": stå där du filmade. Med passthrough syns det riktiga rummet, och det som rörde sig i videon träder fram.
+   Ingen AI: bakgrunden räknas ut som medianen av många rutor, och det som skiljer sig från den (barnet, hunden) blir synligt.
+   Steg: 1) inpassning – en genomskinlig bild följer blicken tills den passar med rummet, avtryckaren låser
+         2) rummet dämpas, minnet tonas fram och spelas i en slinga. Greppknappen = passa in igen. */
+const $ = i => document.getElementById(i), q = new URLSearchParams(location.search), r = Math.PI / 180;
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true; renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(80, 1, .05, 100);
+const video = document.createElement('video'); video.playsInline = true; video.loop = false; video.crossOrigin = 'anonymous';
+const vtex = new THREE.VideoTexture(video); vtex.minFilter = vtex.magFilter = THREE.LinearFilter;
+const bg = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat); bg.magFilter = THREE.LinearFilter;
+let FOV = +(q.get('fov') || 60), T0 = 0, T1 = 0, W = 720, H = 1280, D = 3, steg = 'av', tStart = 0, helBild = false;
+
+// Rummet dämpas något när minnet träder fram (svart med låg täckning över passthrough)
+const dimma = new THREE.Mesh(new THREE.SphereGeometry(40, 32, 16), new THREE.MeshBasicMaterial({ color: 0x0a0806, transparent: true, opacity: 0, side: THREE.BackSide, depthWrite: false }));
+dimma.renderOrder = -1; scene.add(dimma);
+const U = { video: { value: vtex }, bg: { value: bg }, spoke: { value: 1 }, styrka: { value: 0 }, hel: { value: 0 }, px: { value: new THREE.Vector2(1 / 720, 1 / 1280) }, skak: { value: new THREE.Vector2() }, seg: { value: null }, harSeg: { value: 0 }, ruta: { value: new THREE.Vector4(0, 0, 0, 0) } };
+const duk = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false,
+  vertexShader: `varying vec2 v; void main(){ v = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `precision highp float; varying vec2 v; uniform sampler2D video, bg, seg; uniform float spoke, styrka, hel, harSeg; uniform vec2 px, skak; uniform vec4 ruta;
+  vec3 sud(vec2 u){ vec3 c = vec3(0.); for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) c += texture2D(video, u + vec2(i,j)*px*6.).rgb; return c/9.; }
+  void main(){
+    vec3 c = texture2D(video, v).rgb;
+    vec2 k = 1. - abs(v-.5)*2.; float kant = smoothstep(0., .12, k.x)*smoothstep(0., .08, k.y);
+    float rorelse = smoothstep(.15, .32, length(sud(v) - texture2D(bg, v + skak).rgb));          // det som skiljer sig från bakgrunden
+    if (harSeg > .5) {                       // AI-utklippning: människor och djur, mjuk kant
+      vec2 m = vec2(v.x, 1. - v.y); float s = 0.;
+      for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) s += texture2D(seg, m + vec2(i,j)*.006).r;
+      // AI-masken, plus rörelse inom rutan runt motivet: fångar snabba armar och ben som masken (8 ggr/s) inte hinner med
+      vec2 r0 = vec2(ruta.x, ruta.y), r1 = vec2(ruta.z, ruta.w); float inne = step(r0.x, v.x)*step(v.x, r1.x)*step(r0.y, m.y)*step(m.y, r1.y);
+      rorelse = max(smoothstep(.15, .6, s/9.), rorelse*inne);
+    }
+    float a = max(rorelse, hel)*styrka + spoke;
+                                              // spoke = genomskinlig hjälpbild vid inpassning
+    c = mix(vec3(dot(c, vec3(.3,.59,.11))), c, .9);                                          // lite dämpad färg, smälter in i passthrough
+    gl_FragColor = vec4(c, clamp(a, 0., 1.)*kant);
+  }` }));
+duk.renderOrder = 1; scene.add(duk);
+const skylt = (() => {                         // text i VR
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 160; const t = new THREE.CanvasTexture(c);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1.2, .1875), new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false })); m.renderOrder = 2;
+  m.satt = s => { const g = c.getContext('2d'); g.clearRect(0, 0, 1024, 160); g.fillStyle = '#000a'; g.fillRect(0, 0, 1024, 160); g.fillStyle = '#fff'; g.font = '34px system-ui,sans-serif'; g.textAlign = 'center';
+    s.split('\n').forEach((l, i, a) => g.fillText(l, 512, 80 + (i - (a.length - 1) / 2) * 56 + 15)); t.needsUpdate = true; m.visible = !!s; };
+  scene.add(m); return m;
+})();
+
+function storleka() {                          // samma vinkel som telefonen såg (lång sida FOV grader, ställs in vid inpassningen)
+  const f = Math.max(W, H) / 2 / Math.tan(FOV / 2 * r); duk.scale.set(D * W / f, D * H / f, 1);
+}
+const hoppa = t => new Promise(s => { const n = setTimeout(s, 4000); video.onseeked = () => { clearTimeout(n); s(); }; video.currentTime = t; });
+/* AI-utklippning i webbläsaren: MediaPipe Image Segmenter (Apache 2.0) med DeepLab v3 (Pascal VOC-klasser).
+   Allt körs på enheten. Modellen (2,8 MB) och biblioteket hämtas från Google och jsDelivr; videon skickas aldrig. */
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODELL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/deeplab_v3/float32/1/deeplab_v3.tflite';
+const LEVANDE = new Set([3, 8, 10, 12, 13, 15, 17]);   // fågel, katt, ko, hund, häst, person, får
+let segm = null, segTid = 0, segBusy = false, segFot = null;
+const segTex = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat); segTex.magFilter = segTex.minFilter = THREE.LinearFilter; U.seg.value = segTex;
+async function laddaSegm() {
+  if (q.has('utanai')) return;
+  try {
+    $('status').textContent = 'Laddar AI för utklippning (ca 3 MB)';
+    const v = await import(MP + '/vision_bundle.mjs'), fs = await v.FilesetResolver.forVisionTasks(MP + '/wasm');
+    const opt = d => ({ baseOptions: { modelAssetPath: MODELL, delegate: d }, runningMode: 'IMAGE', outputCategoryMask: false, outputConfidenceMasks: true });
+    try { segm = await v.ImageSegmenter.createFromOptions(fs, opt('GPU')); } catch (e) { segm = await v.ImageSegmenter.createFromOptions(fs, opt('CPU')); }
+  } catch (e) { segm = null; console.warn('AI-utklippning gick inte att ladda, använder rörelse', e); }
+}
+// Modellen ser bara 256x256 punkter. Små människor och djur hittas därför först i två grova utsnitt,
+// sedan zoomar den in där de är och följer dem ruta för ruta (som en kameraman). Mörka videor ljusas upp.
+const SEG = 256, segC = document.createElement('canvas'), segG = segC.getContext('2d', { willReadFrequently: true }); segC.width = segC.height = SEG;
+let segUt = null, segLjus = 1, segRuta = null;
+function sakerhet(res, i) { let p = null; for (const k of LEVANDE) { const m = res.confidenceMasks[k]; if (!m) continue; const a = m.getAsFloat32Array(); if (!p) p = new Float32Array(a.length); for (let j = 0; j < a.length; j++) if (a[j] > p[j]) p[j] = a[j]; } return p; }
+function klistra(sx, sy, sz, mw, mh, troskel) {    // kör modellen på ett kvadratiskt utsnitt och lägg in svaret i helbildsmasken
+  segG.filter = `brightness(${segLjus})`; segG.drawImage(video, sx, sy, sz, sz, 0, 0, SEG, SEG);
+  const res = segm.segment(segC), p = sakerhet(res), s = mw / W; res.close(); if (!p) return;
+  const x0 = Math.floor(sx * s), y0 = Math.floor(sy * s), n = Math.ceil(sz * s);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const X = x0 + x, Y = y0 + y; if (X < 0 || Y < 0 || X >= mw || Y >= mh) continue;
+    const c = p[Math.min(SEG - 1, Math.floor(y / n * SEG)) * SEG + Math.min(SEG - 1, Math.floor(x / n * SEG))]; const v = c < troskel ? 0 : Math.min(255, c * 300);
+    if (v > segUt[Y * mw + X]) segUt[Y * mw + X] = v; }
+}
+function segmentera() {                        // ca 8 gånger i sekunden
+  if (!segm || segBusy || video.readyState < 2 || performance.now() - segTid < 120) return;
+  segBusy = true; segTid = performance.now();
+  try {
+    const lit = Math.min(W, H), stor = Math.max(W, H), mw = Math.round(SEG * W / lit), mh = Math.round(SEG * H / lit);
+    if (!segUt || segUt.length !== mw * mh) segUt = new Uint8Array(mw * mh);
+    segUt.fill(0);
+    if (segRuta) klistra(segRuta.x - segRuta.s / 2, segRuta.y - segRuta.s / 2, segRuta.s, mw, mh, .35);
+    else for (const o of [0, (stor - lit) / 2, stor - lit]) klistra(W > H ? o : 0, W > H ? 0 : o, lit, mw, mh, .15);
+    // ram runt det som hittades → nästa utsnitt; fötterna = lägsta raden
+    let x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1, fx = 0, fc = 0;
+    for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) if (segUt[y * mw + x] > 100) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (x1 >= 0) {
+      for (let x = 0; x < mw; x++) if (segUt[y1 * mw + x] > 100) { fx += x; fc++; }
+      const k = W / mw, cx = (x0 + x1 + 1) / 2 * k, cy = (y0 + y1 + 1) / 2 * k, sz = Math.min(lit, Math.max(lit * .3, 1.6 * Math.max(x1 - x0 + 1, y1 - y0 + 1) * k));
+      segRuta = { x: Math.min(W - sz / 2, Math.max(sz / 2, cx)), y: Math.min(H - sz / 2, Math.max(sz / 2, cy)), s: sz };
+      const pad = .35 * Math.max(x1 - x0, y1 - y0) * k; U.ruta.value.set((x0 * k - pad) / W, (y0 * k - pad) / H, ((x1 + 1) * k + pad) / W, ((y1 + 1) * k + pad) / H);   // rutan i bildkoordinater, y nedåt
+      segFot = [fx / fc / mw, (y1 + 1) / mh]; senastT = -1;   // räkna om fötter och avstånd med den nya masken
+    } else { segRuta = null; segFot = null; U.ruta.value.set(0, 0, 0, 0); }
+    MAT.seg.push(performance.now() - segTid);
+    segTex.image = { data: segUt, width: mw, height: mh }; segTex.needsUpdate = true; U.harSeg.value = 1;
+  } catch (e) { console.warn(e); segRuta = null; }
+  segBusy = false;
+}
+// Mätning: bilder per sekund i headsetet (och utklippningens tid) sparas på enheten och visas på startsidan
+const MAT = { n: 0, t0: 0, ram: 0, seg: [], namn: '' };
+function matRam(namn) {
+  if (!renderer.xr.isPresenting) { MAT.t0 = 0; return; }
+  const nu = performance.now(); if (!MAT.t0) { MAT.t0 = nu; MAT.ram = 0; MAT.namn = namn; return; }
+  MAT.ram++; if (nu - MAT.t0 > 5000) {
+    const fps = MAT.ram * 1000 / (nu - MAT.t0), seg = MAT.seg.length ? MAT.seg.reduce((a, b) => a + b, 0) / MAT.seg.length : null;
+    try { localStorage.setItem('ms-matning-' + namn, JSON.stringify({ fps: Math.round(fps), seg: seg && Math.round(seg), nar: new Date().toLocaleString('sv-SE'), enhet: navigator.userAgent.includes('OculusBrowser') ? 'Quest' : 'annan' })); } catch (e) { }
+    MAT.t0 = nu; MAT.ram = 0; MAT.seg = [];
+  }
+}
+let BG = null, BB = 0, BH = 0; const sc = document.createElement('canvas'), sg = sc.getContext('2d', { willReadFrequently: true });
+// Mobilen skakar: hitta hur mycket rutan är förskjuten mot bakgrunden (sök ±5 bildpunkter i låg upplösning), så att möbelkanter inte räknas som rörelse
+let senastT = -1;
+const S = 12;                                  // sök ±12 bildpunkter i 72 bredd (ca 17 %)
+function forskjutning(a, ref, b, h) {
+  let bast = 1e18, bx = 0, by = 0;
+  for (let dy = -S; dy <= S; dy++) for (let dx = -S; dx <= S; dx++) { let e = 0, n = 0;
+    for (let y = S; y < h - S; y += 2) for (let x = S; x < b - S; x += 2) { const i = (y * b + x) * 4, j = ((y + dy) * b + x + dx) * 4; const p = a[i] - ref[j], q2 = a[i + 1] - ref[j + 1]; e += Math.min(p * p + q2 * q2, 2500); n++; }
+    e /= n; if (e < bast) { bast = e; bx = dx; by = dy; } }
+  return [bx, by];
+}
+function skakning() {
+
+  if (!BG || video.readyState < 2 || video.currentTime === senastT) return; senastT = video.currentTime;
+  sg.drawImage(video, 0, 0, BB, BH); const d = sg.getImageData(0, 0, BB, BH).data; const [bx, by] = forskjutning(d, BG, BB, BH);
+  U.skak.value.set(bx / BB, -by / BH);
+  // Fötterna: lägsta raden med tydlig rörelse. Strålen dit från där du står träffar golvet (y = 0 i local-floor) = avståndet.
+  let fot = -1, sx = 0, n = 0;
+  for (let y = BH - 3; y > BH * .25 && fot < 0; y--) { let c = 0, xs = 0;
+    for (let x = 2; x < BB - 2; x++) { const i = (y * BB + x) * 4, j = ((y + by) * BB + x + bx) * 4; if (j < 0 || j >= BG.length) continue;
+      const e = Math.abs(d[i] - BG[j]) + Math.abs(d[i + 1] - BG[j + 1]) + Math.abs(d[i + 2] - BG[j + 2]); if (e > 110) { c++; xs += x; } }
+    if (c >= 3) { fot = y + 1; sx = xs / c; } }
+  let fu = fot > 0 ? [sx / BB, fot / BH] : null; if (U.harSeg.value > .5) fu = segFot;
+  if (fu) {
+    const f = Math.max(W, H) / 2 / Math.tan(FOV / 2 * r), str = new THREE.Vector3((fu[0] - .5) * W / f, -(fu[1] - .5) * H / f, -1).applyQuaternion(las.q);
+    if (str.y < -.02) { const t = -las.p.y / str.y; if (t > .8 && t < 15) { mal = t; fotPunkt.copy(las.p).addScaledVector(str, t); harFot = true; } }
+  }
+}
+let mal = 3, harFot = false; const fotPunkt = new THREE.Vector3();
+// Mjuk skugga på det riktiga golvet under den som träder fram, så att den står där i stället för att sväva
+const skugga = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 4, 64, 64, 62);
+  r.addColorStop(0, 'rgba(0,0,0,.55)'); r.addColorStop(.6, 'rgba(0,0,0,.22)'); r.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(.9, .55), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: 0 }));
+  m.rotation.x = -Math.PI / 2; m.renderOrder = 0; scene.add(m); return m;
+})();
+
+
+async function bakgrund() {                    // medianen av ca 31 rutor = det som står still
+  const b = 72, h = Math.round(b * H / W), cv = document.createElement('canvas'); cv.width = b; cv.height = h;
+  const g = cv.getContext('2d', { willReadFrequently: true }), N = 31, data = [];
+  for (let i = 0; i < N; i++) {
+    await hoppa(T0 + (i + .5) * (T1 - T0) / N); g.drawImage(video, 0, 0, b, h);   // samma avsnitt som visas
+    data.push(g.getImageData(0, 0, b, h).data); $('status').textContent = `Lär mig rummet i videon ${Math.round(i / N * 100)} %`;
+  }
+  const ref = data[N >> 1];                    // rikta in varje ruta mot mittenrutan, kameran drar sig sakta
+  for (let i = 0; i < N; i++) { if (i === N >> 1) continue; const [dx, dy] = forskjutning(data[i], ref, b, h), o = new Uint8ClampedArray(data[i].length);
+    for (let y = 0; y < h; y++) for (let x = 0; x < b; x++) { const sy = Math.min(h - 1, Math.max(0, y - dy)), sx = Math.min(b - 1, Math.max(0, x - dx)); o.set(data[i].subarray((sy * b + sx) * 4, (sy * b + sx) * 4 + 4), (y * b + x) * 4); }
+    data[i] = o; }
+  const ut = new Uint8Array(b * h * 4), v = new Uint8Array(N);
+
+  for (let p = 0; p < b * h * 4; p++) { if ((p & 3) === 3) { ut[p] = 255; continue; } for (let i = 0; i < N; i++) v[i] = data[i][p]; v.sort(); ut[p] = v[N >> 1]; }
+  // canvas läses uppifrån, texturen nerifrån: vänd raderna
+  const vand = new Uint8Array(ut.length); for (let y = 0; y < h; y++) vand.set(ut.subarray(y * b * 4, (y + 1) * b * 4), (h - 1 - y) * b * 4);
+  { let m = 0; for (let p = 0; p < ut.length; p += 4) m += ut[p] * .3 + ut[p + 1] * .59 + ut[p + 2] * .11; m /= ut.length / 4; segLjus = Math.min(2.2, Math.max(1, 110 / Math.max(m, 1))); }
+  bg.image = { data: vand, width: b, height: h }; bg.needsUpdate = true; BG = ut; BB = b; BH = h; sc.width = b; sc.height = h;
+}
+async function oppna(url) {
+  $('status').textContent = 'Läser videon'; video.src = url; video.muted = true;
+  await new Promise((s, x) => { video.onloadeddata = s; video.onerror = () => x(new Error('Videon går inte att spela här.')); });
+  W = video.videoWidth; H = video.videoHeight; U.px.value.set(1 / W, 1 / H);
+  T0 = Math.max(0, +$('fran').value || 0); T1 = +$('till').value > T0 ? Math.min(+$('till').value, video.duration) : video.duration;
+  D = Math.max(1, Math.min(15, +$('avst').value || 3)); storleka();
+  await bakgrund(); await laddaSegm();
+  $('start').hidden = true; $('knappar').hidden = false;
+  // Utan headset: duken står framför dig så att det går att se på skärmen
+  duk.position.set(0, 1.5, -D); dimma.position.set(0, 1.5, 0); U.spoke.value = 0; U.styrka.value = 1; dimma.material.opacity = q.has('prov') ? 0 : 1;
+  await hoppa(T0); video.muted = q.has('tyst'); video.play().catch(() => { $('spela').textContent = 'Spela'; }); steg = 'spelar'; tStart = performance.now();
+}
+for (const k of ["fran", "till", "avst"]) if (q.has(k)) $(k).value = q.get(k);
+// Ett utlagt klipp visas bara om filen finns på sidan
+fetch('vardagsrum.mp4', { method: 'HEAD' }).then(r => { if (r.ok) $('lagt').hidden = false; }).catch(() => { });
+$('lagt').onclick = async () => { $('fran').value = 5; $('status').textContent = 'Hämtar klippet'; try { const r = await fetch('vardagsrum.mp4'); if (!r.ok) throw new Error('Klippet finns inte längre.'); kor(URL.createObjectURL(await r.blob())); } catch (e) { $('status').textContent = e.message; } };
+const kor = u => oppna(u).catch(e => { $('status').textContent = e.message; });
+$('fil').onchange = e => { const f = e.target.files[0]; if (f) kor(URL.createObjectURL(f)); };
+if (q.has('video') && location.hostname === 'localhost') kor('/video/' + encodeURIComponent(q.get('video')));
+$('spela').onclick = () => { if (video.paused) { video.play(); $('spela').textContent = 'Pausa'; } else { video.pause(); $('spela').textContent = 'Spela'; } };
+$('matt').onclick = () => { helBild = !helBild; U.hel.value = helBild ? 1 : 0; $('matt').textContent = helBild ? 'Bara det som rör sig' : 'Visa hela bilden'; };
+
+const huvud = { p: new THREE.Vector3(0, 1.6, 0), q: new THREE.Quaternion() }, fram = new THREE.Vector3();
+function lagg(m, avst, ned) { fram.set(0, -ned, -avst).applyQuaternion(huvud.q); m.position.copy(huvud.p).add(fram); m.quaternion.copy(huvud.q); }
+function inpassning() {
+  steg = 'passa'; video.pause(); hoppa(T0); U.spoke.value = .45; U.styrka.value = 0; dimma.material.opacity = 0;
+  skylt.satt('Ställ dig där du filmade och vrid huvudet\ntills bilden passar. Styrspaken upp/ner ändrar storleken.\nTryck på avtryckaren när den passar.');
+}
+las.p = new THREE.Vector3(0, 1.5, 0); las.q = new THREE.Quaternion();
+function las() {
+  if (steg !== 'passa') { if (steg === 'spelar') $('spela').click(); return; }
+  steg = 'framtrader'; tStart = performance.now(); skylt.satt('');
+  dimma.position.copy(huvud.p); las.p.copy(huvud.p); las.q.copy(huvud.q); mal = D;
+}
+renderer.setAnimationLoop((tid, ram) => {
+  if (renderer.xr.isPresenting && ram) {
+    const p = ram.getViewerPose(renderer.xr.getReferenceSpace());
+    if (p) { const o = p.transform.orientation, x = p.transform.position; huvud.p.set(x.x, x.y, x.z); huvud.q.set(o.x, o.y, o.z, o.w); }
+    if (steg === 'passa') {
+      for (const k of ram.session.inputSources) { const a = k.gamepad && k.gamepad.axes; if (a && a.length > 3 && Math.abs(a[3]) > .2) { FOV = Math.max(30, Math.min(130, FOV * (1 + a[3] * .012))); storleka(); } }
+      lagg(duk, D, 0); lagg(skylt, 1.2, .38);
+    }
+
+    if (steg === 'framtrader') {             // hjälpbilden tonas bort, rummet dämpas, minnet tonas fram
+      const s = (performance.now() - tStart) / 1000;
+      U.spoke.value = .45 * Math.max(0, 1 - s / 1.5); dimma.material.opacity = .45 * Math.min(1, s / 2.5);
+      if (s > 2 && video.paused) { video.currentTime = T0; video.muted = false; video.play(); }
+      U.styrka.value = Math.min(1, Math.max(0, (s - 2) / 3));
+      if (s > 5) steg = 'spelar';
+    }
+  }
+  if (steg === 'spelar' || steg === 'framtrader') {   // slinga: tona ut mot slutet, börja om
+    if (video.currentTime >= T1 - .05 || video.ended) { video.currentTime = T0; video.play(); }
+    const kvar = T1 - video.currentTime, gatt = video.currentTime - T0;
+    if (steg === 'spelar') U.styrka.value = Math.min(1, kvar / 1.2, gatt / 1.2);
+  }
+  if (steg !== 'av') { segmentera(); skakning(); }
+  matRam('paplats');
+  if (steg === 'spelar' || steg === 'framtrader') {   // duken flyttas till det uträknade avståndet; vinkeln är densamma, så bilden ligger kvar rätt
+    D += (mal - D) * .08; storleka();
+    if (harFot && renderer.xr.isPresenting) { skugga.position.lerp(new THREE.Vector3(fotPunkt.x, .005, fotPunkt.z), .2); skugga.material.opacity = U.styrka.value * (helBild ? 0 : 1); } else skugga.material.opacity = 0; fram.set(0, 0, -D).applyQuaternion(las.q); duk.position.copy(las.p).add(fram); duk.quaternion.copy(las.q);
+  }
+  renderer.render(scene, cam);
+});
+function fonster() { if (renderer.xr.isPresenting) return; renderer.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); cam.position.set(0, 1.5, 0); }
+addEventListener('resize', fonster); fonster();
+if (navigator.xr) navigator.xr.isSessionSupported('immersive-ar').then(ok => { $('ar').hidden = !ok; if (!ok) $('status').textContent = 'Den här enheten kan inte visa rummet runt dig. Öppna sidan i headsetet.'; }).catch(() => { });
+$('ar').onclick = async () => {
+  try {
+    const s = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'] });
+    s.addEventListener('select', las); s.addEventListener('squeeze', inpassning);
+    s.addEventListener('end', () => { steg = 'spelar'; duk.position.set(0, 1.5, -D); duk.quaternion.identity(); U.spoke.value = 0; U.styrka.value = 1; skylt.satt(''); fonster(); });
+    await renderer.xr.setSession(s); inpassning();
+  } catch (e) { $('arfel').textContent = 'Kunde inte öppna på plats: ' + e.message; }
+};
+// Bara för test på datorn: ?prov=sekund ritar minnet över en grå "vägg" och skickar bilden till testservern
+if (q.has('prov') && location.hostname === 'localhost') (async () => {
+  for (;;) { await new Promise(s => setTimeout(s, 500)); if (steg === 'spelar') break; }
+  video.pause(); await hoppa(+q.get('prov')); renderer.setAnimationLoop(null); renderer.setPixelRatio(1); renderer.setSize(800, 600); cam.aspect = 4 / 3; cam.updateProjectionMatrix();
+  const ark = document.createElement('canvas'); ark.width = 1600; ark.height = 600; const g = ark.getContext('2d');
+  for (const [i, h] of [[0, 0], [1, 1]]) { U.hel.value = h; vtex.needsUpdate = true; senastT = -1; skakning(); renderer.render(scene, cam); g.fillStyle = '#6b6f6a'; g.fillRect(i * 800, 0, 800, 600); g.drawImage(renderer.domElement, i * 800, 0); }
+  g.fillStyle = '#ff0'; g.font = '20px sans-serif'; g.fillText('uträknat avstånd ' + mal.toFixed(2) + ' m', 10, 24);
+  ark.toBlob(b => fetch('/prov/paplats', { method: 'POST', body: b }), 'image/jpeg', .85);
+})();
+</script>
+</body>
+</html>
